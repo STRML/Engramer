@@ -33,6 +33,8 @@ def fit_logits(
     conditions give p_i = clip(a, f_i - l1, f_i + l1). The only unknown in
     each row is a, since the probabilities must sum to one.
     """
+    if isinstance(l1, bool) or not np.isfinite(l1) or not 1e-12 <= float(l1) < 1:
+        raise ValueError("l1 must be between 1e-12 and 1")
     starts = offsets[:-1]
     sizes = np.diff(offsets)
     row = np.repeat(np.arange(len(sizes)), sizes)
@@ -55,7 +57,7 @@ def fit_logits(
         hi = np.ones_like(lo)
         left, right = lower[pick], upper[pick]
         group = np.repeat(np.arange(len(lo)), sizes[retry])
-        first = np.cumsum(sizes[retry]) - sizes[retry]
+        first = np.cumsum(sizes[retry], dtype=np.int64) - sizes[retry]
         for _ in range(52):
             mid = np.sqrt(lo) * np.sqrt(hi)
             probabilities = np.clip(mid[group], left, right)

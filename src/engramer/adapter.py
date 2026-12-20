@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from itertools import chain, islice
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.numpy import save_file
 
 from ._fit import count_transitions, fit_logits
@@ -47,8 +48,23 @@ class _Config:
             raise ValueError("vocab_size must be between 2 and 2**31 - 1")
         if self.min_order > self.max_order:
             raise ValueError("min_order must be <= max_order")
-        if not 0 < self.l1 < 1 or self.l1 / self.vocab_size == 0:
+        if isinstance(self.l1, bool) or not 0 < self.l1 < 1 or self.l1 / self.vocab_size == 0:
             raise ValueError("l1 must be between 0 and 1 and numerically resolvable")
+        if self.vocab_hash is not None and not isinstance(self.vocab_hash, str):
+            raise ValueError("vocab_hash must be a string or None")
+
+
+def _is_hub_repo_id(value: str) -> bool:
+    if (
+        "\\" in value
+        or value.endswith(".safetensors")
+        or not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", value, flags=re.ASCII)
+    ):
+        return False
+    owner, repo = value.split("/", 1)
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return False
+    return not Path(owner).exists()
 
 
 class EngramAdapter:
@@ -91,6 +107,8 @@ class EngramAdapter:
         batch_size: int = 16,
     ) -> EngramAdapter:
         """Fit separate documents of unpadded token IDs. Order counts prefix tokens."""
+        if isinstance(l1, bool) or not np.isfinite(l1) or not 1e-12 <= float(l1) < 1:
+            raise ValueError("l1 must be between 1e-12 and 1")
         config = _Config(vocab_size, min_order, max_order, float(l1), min_count, None)
         return cls._fit(sequences, config, model, batch_size)
 
@@ -108,8 +126,10 @@ class EngramAdapter:
         batch_size: int = 16,
     ) -> EngramAdapter:
         """Tokenize each document independently, with no padding or added BOS/EOS."""
-        if isinstance(texts, str):
+        if isinstance(texts, (str, bytes)):
             raise TypeError("pass a collection of documents, e.g. [text]")
+        if isinstance(l1, bool) or not np.isfinite(l1) or not 1e-12 <= float(l1) < 1:
+            raise ValueError("l1 must be between 1e-12 and 1")
         config = _Config(
             len(tokenizer), min_order, max_order, float(l1), min_count, _vocab_hash(tokenizer)
         )
@@ -135,7 +155,7 @@ class EngramAdapter:
 
         offsets = np.empty(len(table) + 1, dtype=np.int64)
         offsets[0] = 0
-        offsets[1:] = np.cumsum([len(v) for v in table.values()])
+        offsets[1:] = np.cumsum([len(v) for v in table.values()], dtype=np.int64)
         tokens = np.fromiter(chain.from_iterable(table.values()), np.int32, count=offsets[-1])
         counts = np.fromiter(
             chain.from_iterable(v.values() for v in table.values()), np.int64, count=offsets[-1]
@@ -157,7 +177,10 @@ class EngramAdapter:
         return cls(config, index, offsets, tokens[keep], weights[keep])
 
     def _match(self, ids: Sequence[int]) -> slice | None:
-        suffix = tuple(map(token_id, ids[-self.config.max_order :]))
+        tail = ids[-self.config.max_order :]
+        if hasattr(tail, "tolist"):
+            tail = tail.tolist()
+        suffix = tuple(map(token_id, tail))
         for order in range(len(suffix), self.config.min_order - 1, -1):
             row = self._index.get(suffix[-order:])
             if row is not None:
@@ -262,7 +285,12 @@ class EngramAdapter:
         path = Path(path_or_repo_id)
         if path.is_dir():
             path = path / _FILENAME
-        elif isinstance(path_or_repo_id, str) and not path.exists() and not path.is_absolute():
+        elif (
+            isinstance(path_or_repo_id, str)
+            and not path.exists()
+            and not path.is_absolute()
+            and _is_hub_repo_id(path_or_repo_id)
+        ):
             from huggingface_hub import hf_hub_download
 
             path = Path(
@@ -275,13 +303,19 @@ class EngramAdapter:
             )
         with safe_open(path, framework="numpy") as f:
             meta = f.metadata() or {}
-            if meta.get("format") != "engramer-v1":
+            if meta.get("format") != "engramer-v1" or "config" not in meta:
                 raise ValueError("expected an engramer-v1 checkpoint")
-            config = _Config(**json.loads(meta["config"]))
-            contexts = f.get_tensor("contexts")
-            offsets = f.get_tensor("offsets")
-            tokens = f.get_tensor("tokens")
-            weights = f.get_tensor("weights")
+            try:
+                raw_cfg = json.loads(meta["config"])
+                if not isinstance(raw_cfg, dict):
+                    raise TypeError("config must decode to an object")
+                config = _Config(**raw_cfg)
+                contexts = f.get_tensor("contexts")
+                offsets = f.get_tensor("offsets")
+                tokens = f.get_tensor("tokens")
+                weights = f.get_tensor("weights")
+            except (KeyError, TypeError, ValueError, SafetensorError) as exc:
+                raise ValueError("invalid adapter checkpoint metadata or tensors") from exc
 
         if (
             contexts.dtype != np.int32
@@ -300,8 +334,14 @@ class EngramAdapter:
             or np.any(tokens < 0)
             or np.any(tokens >= config.vocab_size)
             or not np.isfinite(weights).all()
+            or np.any(weights == 0)
         ):
             raise ValueError("invalid adapter tensors")
+        if len(tokens) > 1:
+            row_ids = np.repeat(np.arange(len(contexts), dtype=np.int64), np.diff(offsets))
+            packed = (row_ids << 32) | tokens.astype(np.int64)
+            if len(np.unique(packed)) != len(packed):
+                raise ValueError("invalid adapter tensors: duplicate token in row")
         index = {}
         for row, padded in enumerate(contexts.tolist()):
             key = tuple(padded[padded.count(-1) :])
