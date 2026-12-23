@@ -1,4 +1,10 @@
-"""Distill a sparse memory into an ordinary PEFT output-head LoRA."""
+"""Distill a sparse memory into an ordinary PEFT output-head LoRA.
+
+Deprecated for gated memory injection: distilling sparse memory into an
+unconditional output-head LoRA measured a 99.4% unrelated top-1 flip rate.
+Prefer the v2 gated modules (`memory_store`, `conformal_gate`, `span_decoder`,
+`prompt_inject`) instead.
+"""
 
 from __future__ import annotations
 

@@ -226,7 +226,7 @@ def test_multitoken_semantic_generation_and_rejected_colliding_prompt(tok, tmp_p
                 n_embd=8,
                 n_head=1,
                 n_layer=1,
-                initializer_range=0,
+                initializer_range=0.0,
                 pad_token_id=tok.pad_token_id,
                 eos_token_id=None,
                 bos_token_id=None,
